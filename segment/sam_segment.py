@@ -6,11 +6,20 @@ from segment_anything import sam_model_registry, SamPredictor
 class SAMSegmenter:
     """SAM-based foreground segmentation for chair images.
 
-    Strategy: background subtraction to locate the chair roughly,
-    then SAM point + box prompt for precise segmentation.
-    Shadows are removed by colour analysis.
+    Strategy:
+      1. Background subtraction (white bg known).
+      2. Morphological close to bridge fragmented regions.
+      3. Multi-region SAM prompts: find top-N connected components
+         in the non-background mask, give each a point+box prompt.
+      4. For each prompt, pick the SAM mask with largest overlap to
+         non-bg (not the highest score) to maximise coverage.
+      5. Union all picked masks, intersect with non-bg.
+      6. Shadow colour filter is used ONLY to skip pure-shadow prompt
+         regions — never to delete pixels from the final mask.
+      7. Morphological cleanup + hole filling.
 
-    Designed for images on white background with grey ground shadows.
+    Designed for rendered chair images on white background with grey
+    ground shadows.  Works across chair colours including grey/dark.
     """
 
     def __init__(
@@ -18,19 +27,25 @@ class SAMSegmenter:
         checkpoint_path: str,
         model_type: str = "vit_h",
         device: str = "cuda",
+        bg_gray_thresh: int = 240,
         shadow_channel_diff: int = 15,
         shadow_gray_low: int = 80,
         shadow_gray_high: int = 210,
-        bg_gray_thresh: int = 240,
+        max_prompts: int = 8,
+        min_component_area: int = 500,
+        close_kernel_size: int = 15,
     ):
         self.sam = sam_model_registry[model_type](checkpoint=checkpoint_path)
         self.sam.to(device=device)
         self.predictor = SamPredictor(self.sam)
         self.device = device
+        self.bg_gray_thresh = bg_gray_thresh
         self.shadow_channel_diff = shadow_channel_diff
         self.shadow_gray_low = shadow_gray_low
         self.shadow_gray_high = shadow_gray_high
-        self.bg_gray_thresh = bg_gray_thresh
+        self.max_prompts = max_prompts
+        self.min_component_area = min_component_area
+        self.close_kernel_size = close_kernel_size
 
     # ------------------------------------------------------------------ #
     #  Public API
@@ -53,55 +68,103 @@ class SAMSegmenter:
         if not non_bg.any():
             return np.zeros((h, w), dtype=np.uint8)
 
-        # --- 2. Shadow mask ---
+        # --- 2. Morphological close to bridge gaps (thin legs, slats) ---
+        non_bg_u8 = (non_bg * 255).astype(np.uint8)
+        k_close = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE,
+            (self.close_kernel_size, self.close_kernel_size),
+        )
+        non_bg_closed = cv2.morphologyEx(non_bg_u8, cv2.MORPH_CLOSE, k_close)
+
+        # --- 3. Shadow mask (used ONLY for prompt selection) ---
         shadow = self._compute_shadow_mask(image, gray)
 
-        # --- 3. Rough chair region (non-bg minus shadow) ---
-        chair_rough = non_bg & ~shadow
-        if chair_rough.sum() < non_bg.sum() * 0.15:
-            # Shadow filter too aggressive — fall back to non-bg only
-            chair_rough = non_bg
-
-        # --- 4. Find largest connected component → centroid + bbox ---
-        chair_uint8 = (chair_rough * 255).astype(np.uint8)
-        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
-            chair_uint8
+        # --- 4. Find connected components in closed non-bg ---
+        n_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+            non_bg_closed
         )
-        if num_labels <= 1:
+        if n_labels <= 1:
             return np.zeros((h, w), dtype=np.uint8)
 
-        areas = stats[1:, cv2.CC_STAT_AREA]
-        largest = 1 + int(np.argmax(areas))
-        cx, cy = centroids[largest]
-        x, y, bw, bh = stats[largest][:4]
-        bbox = np.array([x, y, x + bw, y + bh], dtype=np.float32)
+        # --- 5. Build prompt candidates ---
+        # Skip components that are > 80 % shadow (likely pure shadow blobs).
+        # Keep everything else, sorted by area descending.
+        candidates = []
+        for i in range(1, n_labels):
+            area = stats[i, cv2.CC_STAT_AREA]
+            if area < self.min_component_area:
+                continue
+            region = labels == i
+            shadow_ratio = (shadow & region).sum() / max(region.sum(), 1)
+            if shadow_ratio > 0.80:
+                continue
+            candidates.append((area, i))
 
-        # --- 5. SAM prompt: box + centre point ---
+        # Fallback: if everything was filtered as shadow, use all components
+        if not candidates:
+            for i in range(1, n_labels):
+                area = stats[i, cv2.CC_STAT_AREA]
+                if area >= self.min_component_area:
+                    candidates.append((area, i))
+
+        candidates.sort(reverse=True)
+        prompts = candidates[: self.max_prompts]
+
+        if not prompts:
+            return np.zeros((h, w), dtype=np.uint8)
+
+        # --- 6. SAM multi-prompt segmentation ---
         self.predictor.set_image(image)
-        point_coords = np.array([[cx, cy]], dtype=np.float32)
-        point_labels = np.array([1])
 
-        masks, scores, _ = self.predictor.predict(
-            point_coords=point_coords,
-            point_labels=point_labels,
-            box=bbox[None, :],
-            multimask_output=True,
-        )
-        best_idx = int(np.argmax(scores))
-        sam_mask = masks[best_idx]
+        combined = np.zeros((h, w), dtype=bool)
 
-        # --- 6. Remove shadow inside SAM mask ---
-        final = sam_mask & ~shadow
+        for _, idx in prompts:
+            cx, cy = centroids[idx]
+            x, y, bw, bh = stats[idx][:4]
 
-        # --- 7. Fallback if SAM result too small ---
-        if final.sum() < chair_rough.sum() * 0.30:
-            final = chair_rough.copy()
+            # Expand bbox slightly so SAM has context
+            pad = 10
+            x0 = max(0, int(x) - pad)
+            y0 = max(0, int(y) - pad)
+            x1 = min(w, int(x + bw) + pad)
+            y1 = min(h, int(y + bh) + pad)
+            box = np.array([[x0, y0, x1, y1]], dtype=np.float32)
 
-        # --- 8. Morphological cleanup ---
-        final_uint8 = (final * 255).astype(np.uint8)
-        final_uint8 = self._morphological_cleanup(final_uint8)
+            point_coords = np.array([[cx, cy]], dtype=np.float32)
+            point_labels = np.array([1])
 
-        return final_uint8
+            masks, scores, _ = self.predictor.predict(
+                point_coords=point_coords,
+                point_labels=point_labels,
+                box=box,
+                multimask_output=True,
+            )
+
+            # Pick the mask with the largest overlap with non_bg
+            # (not the highest IoU score — we want coverage, not confidence)
+            best_mask = None
+            best_overlap = 0
+            for m in masks:
+                overlap = int((m & non_bg).sum())
+                if overlap > best_overlap:
+                    best_overlap = overlap
+                    best_mask = m
+
+            if best_mask is not None:
+                combined |= best_mask
+
+        # --- 7. Intersect with non_bg (remove any background leakage) ---
+        combined = combined & non_bg
+
+        # --- 8. Fallback to background subtraction if SAM produced too little ---
+        if combined.sum() < non_bg.sum() * 0.15:
+            combined = non_bg.copy()
+
+        # --- 9. Morphological cleanup ---
+        final = (combined * 255).astype(np.uint8)
+        final = self._morphological_cleanup(final)
+
+        return final
 
     def segment_file(self, image_path: str, output_path: str) -> bool:
         """Segment one image file and save the mask."""
@@ -119,7 +182,11 @@ class SAMSegmenter:
     # ------------------------------------------------------------------ #
 
     def _compute_shadow_mask(self, image: np.ndarray, gray: np.ndarray) -> np.ndarray:
-        """Shadow = low RGB channel difference (greyish) + mid brightness."""
+        """Shadow = low RGB channel difference (greyish) + mid brightness.
+
+        Used only to skip pure-shadow regions when selecting SAM prompt
+        points.  Never applied to the final mask.
+        """
         r = image[:, :, 0].astype(np.int16)
         g = image[:, :, 1].astype(np.int16)
         b = image[:, :, 2].astype(np.int16)
@@ -134,7 +201,7 @@ class SAMSegmenter:
         return shadow
 
     def _morphological_cleanup(self, mask: np.ndarray) -> np.ndarray:
-        kernel = np.ones((5, 5), np.uint8)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
         mask = self._remove_small_components(mask, min_area=500)
