@@ -33,7 +33,8 @@ class SAMSegmenter:
         shadow_gray_high: int = 210,
         max_prompts: int = 8,
         min_component_area: int = 500,
-        close_kernel_size: int = 15,
+        close_kernel_size: int = 9,
+        max_hole_area: int = 1000,
     ):
         self.sam = sam_model_registry[model_type](checkpoint=checkpoint_path)
         self.sam.to(device=device)
@@ -46,6 +47,7 @@ class SAMSegmenter:
         self.max_prompts = max_prompts
         self.min_component_area = min_component_area
         self.close_kernel_size = close_kernel_size
+        self.max_hole_area = max_hole_area
 
     # ------------------------------------------------------------------ #
     #  Public API
@@ -201,11 +203,11 @@ class SAMSegmenter:
         return shadow
 
     def _morphological_cleanup(self, mask: np.ndarray) -> np.ndarray:
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
         mask = self._remove_small_components(mask, min_area=500)
-        mask = self._fill_holes(mask)
+        mask = self._fill_small_holes(mask, max_hole_area=self.max_hole_area)
         return mask
 
     @staticmethod
@@ -218,10 +220,24 @@ class SAMSegmenter:
         return result
 
     @staticmethod
-    def _fill_holes(mask: np.ndarray) -> np.ndarray:
-        contours, _ = cv2.findContours(
-            mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    def _fill_small_holes(mask: np.ndarray, max_hole_area: int = 1000) -> np.ndarray:
+        """Fill only small holes (< max_hole_area) to preserve chair concavities.
+
+        Uses RETR_CCOMP to find internal holes (contours with a parent).
+        Large holes — e.g. gaps between folding-chair legs, backrest slots —
+        are kept open; only noise-level pinholes are filled.
+        """
+        contours, hierarchy = cv2.findContours(
+            mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
         )
-        filled = np.zeros_like(mask)
-        cv2.drawContours(filled, contours, -1, 255, thickness=cv2.FILLED)
-        return filled
+        if hierarchy is None:
+            return mask
+        result = mask.copy()
+        for i, contour in enumerate(contours):
+            # hierarchy[0][i] = [next, prev, first_child, parent]
+            # parent != -1 means this contour is an internal hole
+            if hierarchy[0][i][3] != -1:
+                area = cv2.contourArea(contour)
+                if area < max_hole_area:
+                    cv2.drawContours(result, [contour], -1, 255, thickness=cv2.FILLED)
+        return result
