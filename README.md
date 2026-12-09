@@ -98,8 +98,10 @@ pip install -e .
 Then, from this repo:
 
 ```bash
-python depth.py                                   # first shape with masks
+python depth.py                                   # first shape, bird-view depth
 python depth.py --shape_filter shape_1127 --max_images 10
+python depth.py --render_view front                # depth from a front camera
+python depth.py --render_view original             # depth from the DA3 camera
 python depth.py --ply /path/to/existing_points.ply  # denoise + depth PNG only
 ```
 
@@ -108,15 +110,26 @@ Each query image produces its **own** `<stem>_points.ply` plus a matching
 `<stem>_depth.png`; nothing is merged into a single cloud.
 
 `depth.py` uses `data/dataset.py` (`BrokenChairsDataset`) to load the RGB
-images and SAM masks, runs DA3 on each image, resizes the predicted depth
-back to the original image size, drops pixels outside the mask, and
-back-projects with the camera intrinsics K only (RT / RT_ are not used). Each
-PLY has XYZ and RGB columns, in the camera coordinate frame.
+images and SAM masks, runs DA3 on each image to get BOTH depth and the
+predicted camera-to-world pose, resizes the depth back to the original image
+size, drops pixels outside the mask, back-projects with the camera intrinsics
+K only (RT / RT_ from a JSON are never used as input poses), then applies
+DA3's predicted c2w to put the points in the **world coordinate frame**. Each
+PLY has XYZ and RGB columns in that world frame. Use `--no_world` to keep the
+camera frame instead.
+
+The depth PNG is not the raw model depth: it is re-rendered from the world
+points through a configurable camera pose with K (nearest Z per pixel).
+`--render_view` selects the pose: `original` = DA3's predicted camera,
+`bird` (default) = camera above the object centre looking down,
+`front` = camera along the predicted forward axis, `custom` = load a JSON with
+`c2w` (and optional `K`) via `--render_pose_json`. Colour is near=red/far=blue.
 
 With `--ply`, no DA3 or GPU is needed: an existing ASCII PLY is denoised and
-its depth PNG is rendered directly from the (denoised) points via K, so the
-PNG always corresponds to the PLY. Use `--image_size WxH` if the point scale
-does not match the default `2*cx x 2*cy`; the depth canvas auto-expands so no
+its depth PNG rendered. Pass `--input_c2w_json {"c2w": [[...4x4...]]}` to first
+transform a camera-frame PLY into world coordinates (e.g. using a known c2w),
+then it is rendered with the chosen `--render_view`. Use `--image_size WxH`
+to override the default `2*cx x 2*cy` canvas; the canvas auto-expands so no
 points are cropped.
 
 Default model is `depth-anything/DA3METRIC-LARGE`; its depth is converted to
