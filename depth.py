@@ -1,13 +1,25 @@
-"""Depth Anything 3 (DA3) depth -> masked, world-frame point cloud + depth PNG.
+"""Depth Anything 3 (DA3) depth -> masked point cloud + RGB-aligned depth PNG.
 
 Phase 2 prototype: process ONE shape from ``data/dataset.py``.  For every
-``shape_xxxx/images/*.png`` the existing ``BrokenChairsDataset`` supplies the
-RGB image and its ``sam_mask/*.png`` foreground mask.  DA3 predicts depth
-**and camera extrinsics**, the depth is resampled to the original image size,
-pixels outside the mask are discarded, and the remaining pixels are
-back-projected with the camera intrinsics K only (RT/RT_ from the JSON are
-never used as *input* poses).  The camera-frame points are then transformed
-to the world frame with DA3's predicted camera-to-world (c2w) extrinsics.
+``shape_xxxx/images/*.png`` the ``BrokenChairsDataset`` supplies the RGB image
+and its ``sam_mask/*.png`` foreground mask.  DA3 predicts depth **and** a
+camera pose; the depth is resampled to the source image size, pixels outside
+the mask are discarded, and the remaining pixels are back-projected with the
+camera intrinsics K only (RT/RT_ from a JSON are never used as input poses).
+
+Camera-pose convention (IMPORTANT): DA3's ``prediction.extrinsics`` is a
+**world-to-camera (w2c)** matrix.  We invert it once to obtain c2w and use the
+single convention ``c2w = [R | t], p_world = R @ p_cam + t`` everywhere.
+
+Per query image we write, into ``<code_dir>/tmp/`` (or --output_dir):
+
+* ``<stem>_points.ply`` — one independent PLY per image, in the world frame,
+  with mask-filtered and de-noised (isolated-point-removed) points.
+* ``<stem>_depth.png``  — a depth image rendered from those same points through
+  the query camera (``--render_view original``, the default).  Because the
+  points were back-projected from this RGB image with K, projecting them back
+  with K lands on the exact same pixel grid: the PNG is **pixel-aligned with
+  the query RGB image**, and no auto-expansion shifts the canvas.
 
 Setup (on the GPU server)::
 
@@ -18,24 +30,15 @@ Setup (on the GPU server)::
     # If Hugging Face is unreachable:
     # export HF_ENDPOINT=https://hf-mirror.com
 
-Run from this repo (one PLY + one depth PNG per query image, all in tmp/)::
+Run from this repo::
 
-    python depth.py
+    python depth.py                                   # first shape, aligned depth
     python depth.py --shape_filter shape_1127 --max_images 10
-    python depth.py --depth_source render --render_view front   # re-render
+    python depth.py --render_view bird                # optional NEW viewpoint
 
 Denoise and re-render an EXISTING PLY (no DA3 / no GPU needed)::
 
     python depth.py --ply /path/to/foo_points.ply
-
-Each query image gets its own ``<shape_id>_<image_stem>_points.ply`` and
-``<shape_id>_<image_stem>_depth.png`` under ``<code_dir>/tmp/`` (or
-``--output_dir``).  No merged point cloud is written.  The PLY is in the
-**world frame** defined by DA3's predicted c2w.  By default the depth PNG is
-DA3's own predicted depth, resampled to the source RGB grid and cut by the
-SAM mask, so it is pixel-aligned with the RGB image and needs no extrinsics.
-``--depth_source render`` instead rasterises the world-frame points through a
-configurable camera pose (``--render_view``) when another viewpoint is wanted.
 """
 
 from __future__ import annotations
@@ -44,7 +47,6 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -100,12 +102,13 @@ def as_4x4(extrinsics, name: str = "extrinsics") -> np.ndarray:
 def infer_depth(
     model, image_rgb: np.ndarray, process_res: int
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """Return (depth map, DA3-predicted c2w pose) for one RGB image.
+    """Return ``(depth_map, c2w)`` for one RGB image.
 
-    DA3's ``prediction.extrinsics`` is a camera-to-world matrix (N,4,4), the
-    same convention used by the official ``camera_space_to_world_space()``.
-    Older/minimal model stubs may not expose it; then c2w is None and the
-    identity transform is used.
+    DA3's ``prediction.extrinsics`` is a world-to-camera (w2c) matrix (see
+    ``utils/export/glb.py``: ``c2w = np.linalg.inv(ext_w2c)``).  We invert it
+    here so every other function in this file uses ONE convention: c2w with
+    ``p_world = R @ p_cam + t``.  Model stubs without extrinsics yield None
+    (identity c2w downstream).
     """
     prediction = model.inference([image_rgb], process_res=process_res)
     depth = np.asarray(prediction.depth)
@@ -114,7 +117,8 @@ def infer_depth(
     c2w = None
     ext = getattr(prediction, "extrinsics", None)
     if ext is not None and np.asarray(ext).size:
-        c2w = as_4x4(ext, "prediction.extrinsics")
+        w2c = as_4x4(ext, "prediction.extrinsics (w2c)")
+        c2w = np.linalg.inv(w2c)
     return depth.astype(np.float64), c2w
 
 
@@ -163,7 +167,7 @@ def depth_to_pointcloud(
 
 
 # ---------------------------------------------------------------------------
-# Extrinsics / world-frame helpers (DA3 convention: c2w, camera looks along +Z)
+# Extrinsics / world-frame helpers (single convention: c2w, camera looks +Z)
 # ---------------------------------------------------------------------------
 
 def camera_to_world(points: np.ndarray, c2w: np.ndarray) -> np.ndarray:
@@ -186,10 +190,7 @@ def _unit(v: np.ndarray) -> np.ndarray | None:
 def look_at_c2w(
     eye: np.ndarray, target: np.ndarray, up_hint: np.ndarray
 ) -> np.ndarray:
-    """Build a camera-to-world matrix (right-handed, camera looks along +Z).
-
-    Camera axes: X = right = up_hint x forward, Y = forward x X, Z = forward.
-    """
+    """Build a camera-to-world matrix (right-handed, camera looks along +Z)."""
     forward = _unit(np.asarray(target) - np.asarray(eye))
     if forward is None:
         raise ValueError("look_at_c2w: eye and target coincide")
@@ -219,11 +220,10 @@ def build_render_pose(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return (c2w, intrinsics) of the camera used to render the depth PNG.
 
-    ``original`` reuses DA3's predicted pose (round-trips to the source view).
-    ``bird`` / ``front`` build a new pose relative to the predicted camera:
-    the object's PCA/bounding centre is the target, and the offset direction
-    is the predicted camera's local up / forward axis.
-    ``custom`` loads a JSON file with ``c2w`` and optional ``K``.
+    ``original`` (default) reuses the query camera pose, so the PNG is aligned
+    with the query RGB image.  ``bird`` / ``front`` build a NEW viewpoint
+    relative to the predicted camera (opt-in only).  ``custom`` loads a JSON
+    with ``c2w`` and optional ``K``.
     """
     predicted_c2w = as_4x4(predicted_c2w) if predicted_c2w is not None else np.eye(4)
 
@@ -273,10 +273,17 @@ def render_depth_from_world(
     c2w: np.ndarray,
     K: np.ndarray,
     image_size: tuple[int, int],
+    auto_expand: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Render a depth PNG from ``world_points`` through a camera pose."""
+    """Render a depth PNG from ``world_points`` through camera ``c2w``.
+
+    The world points are mapped back to that camera with ``world_to_camera``
+    and projected with K.  With ``c2w`` = the query camera and
+    ``auto_expand=False`` at the original image size, the output is pixel-
+    aligned with the query RGB image.
+    """
     cam_points = world_to_camera(world_points, c2w)
-    return render_depth_from_pointcloud(cam_points, K, image_size, auto_expand=True)
+    return render_depth_from_pointcloud(cam_points, K, image_size, auto_expand=auto_expand)
 
 
 def remove_isolated_points(
@@ -344,12 +351,13 @@ def render_depth_from_pointcloud(
     points: np.ndarray,
     K: np.ndarray,
     image_size: tuple[int, int],
-    auto_expand: bool = True,
+    auto_expand: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Rasterise camera-frame points into a depth map via K (nearest Z wins).
 
-    ``auto_expand`` grows the canvas to contain every projected point so an
-    existing PLY is never silently cropped.
+    ``auto_expand=False`` (the default and the aligned path) keeps the exact
+    ``image_size`` canvas so the PNG stays on the query image's pixel grid.
+    Set it True only when rendering a NEW viewpoint and no cropping is wanted.
     """
     h, w = image_size
     depth = np.zeros((h, w), dtype=np.float64)
@@ -490,7 +498,7 @@ def process_one_image(
     model_depth: np.ndarray | None = None,
     mask: np.ndarray | None = None,
 ) -> None:
-    """Transform to world frame, denoise, write one PLY + one depth PNG."""
+    """World-frame PLY (masked + de-noised) + depth PNG from the query camera."""
     c2w = as_4x4(c2w) if c2w is not None else np.eye(4)
     c2w = c2w.copy()
     c2w[:3, 3] *= pose_scale  # keep pose in the same scale as metric depth
@@ -519,8 +527,7 @@ def process_one_image(
             and model_depth is not None
             and mask is not None
         ):
-            # DA3's own depth at the source view: resample to the RGB grid and
-            # keep only masked pixels.  Pixel-aligned with RGB, no extrinsics.
+            # Optional: DA3's own depth at the source view (no pose involved).
             aligned = model_depth
             if aligned.shape[:2] != mask.shape[:2]:
                 aligned = cv2.resize(
@@ -533,23 +540,28 @@ def process_one_image(
             render_pose, K_render = build_render_pose(
                 args.render_view, world_points, c2w, K, args.render_pose_json
             )
+            aligned_view = args.render_view == "original"
             depth, valid = render_depth_from_world(
-                world_points, render_pose, K_render, image_size
+                world_points, render_pose, K_render, image_size,
+                auto_expand=not aligned_view,
             )
             colorize_depth(depth, valid, png_path)
-            depth_tag = f"{args.render_view} view"
+            depth_tag = (
+                "original view (RGB-aligned)" if aligned_view
+                else f"{args.render_view} view (new viewpoint)"
+            )
         depth_msg = f", depth -> {png_path}"
 
     print(
         f"  {basename}: {len(world_points)} points "
         f"({info.get('removed_points', 0)} isolated removed) "
-        f"[{depth_tag or args.render_view + ' view'}] -> {ply_path}{depth_msg}"
+        f"[{depth_tag or args.render_view}] -> {ply_path}{depth_msg}"
     )
     sys.stdout.flush()
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="DA3 depth -> world point cloud")
+    parser = argparse.ArgumentParser(description="DA3 depth -> masked world point cloud")
     parser.add_argument(
         "--data_root",
         default="/data/xje/datasets/brokenchairs180k/shapes",
@@ -594,16 +606,16 @@ def main() -> int:
         help="WxH for --ply depth rendering (default: 2*cx x 2*cy from K)",
     )
     parser.add_argument(
-        "--depth_source", default="model", choices=["model", "render"],
-        help="Depth PNG source: 'model' = DA3 predicted depth resampled to RGB "
-             "size and masked by SAM (pixel-aligned, default); 'render' = "
-             "rasterise the world-frame point cloud through --render_view",
+        "--depth_source", default="render", choices=["render", "model"],
+        help="Depth PNG source: 'render' (default) = rasterise the point cloud "
+             "through --render_view (use 'original' for RGB alignment); "
+             "'model' = DA3's raw depth map masked by SAM",
     )
     parser.add_argument(
-        "--render_view", default="bird",
+        "--render_view", default="original",
         choices=["original", "bird", "front", "custom"],
-        help="Camera pose for the depth PNG when --depth_source render "
-             "(default: bird = above the object)",
+        help="Camera pose for the rendered depth PNG (default: original = query "
+             "camera, pixel-aligned with RGB). bird/front/custom are NEW views.",
     )
     parser.add_argument(
         "--render_pose_json", default=None,
@@ -705,7 +717,8 @@ def main() -> int:
     print(f"Intrinsics K (only, for backprojection):\n{K}")
     depth_desc = (
         "DA3 model depth (RGB-aligned)" if args.depth_source == "model"
-        else f"{args.render_view} view (re-rendered)"
+        else f"point cloud, {args.render_view} view"
+        + (" (RGB-aligned)" if args.render_view == "original" else " (new view)")
     )
     print(f"Depth PNG source: {depth_desc}; outputs in {output_dir}")
 
