@@ -105,9 +105,10 @@ python depth.py --shape_filter shape_1127 --max_images 10
 `depth.py` uses `data/dataset.py` (`BrokenChairsDataset`) to load the RGB
 images and SAM masks, runs DA3 on each image, resizes the predicted depth
 back to the original image size, drops pixels outside the mask, and
-back-projects with the camera intrinsics K only (RT / RT_ are not used). The
-output is `<shape_id>_points.ply` in the code directory, with XYZ and RGB
-columns, in the camera coordinate frame.
+back-projects with the camera intrinsics K only (RT / RT_ are not used). Each
+query image produces its own `<shape_id>_<image_stem>_points.ply` in the code
+directory (or `--output_dir`), with XYZ and RGB columns, in the camera
+coordinate frame. Point clouds from different images are not merged.
 
 Default model is `depth-anything/DA3METRIC-LARGE`; its depth is converted to
 metric scale with `focal * depth / 300` using the focal length from K. Use

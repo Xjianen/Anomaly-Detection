@@ -22,7 +22,8 @@ Run from this repo::
     python depth.py
     python depth.py --shape_filter shape_1127 --max_images 10
 
-The PLY is written to the code directory as ``<shape_id>_points.ply``.
+Each image gets its own PLY in the code directory, named
+``<shape_id>_<image_stem>_points.ply``.
 """
 
 from __future__ import annotations
@@ -200,9 +201,9 @@ def main() -> int:
         help="Disable metric conversion even for DA3Metric",
     )
     parser.add_argument(
-        "--output",
-        default=None,
-        help="PLY path (default: <code_dir>/<shape_id>_points.ply)",
+        "--output_dir",
+        default=str(CODE_DIR),
+        help="Directory for per-image PLY files (default: code directory)",
     )
     args = parser.parse_args()
 
@@ -248,8 +249,9 @@ def main() -> int:
     print(f"Intrinsics K (only):\n{K}")
 
     model = build_model(args)
-    all_points: list[np.ndarray] = []
-    all_colors: list[np.ndarray] = []
+    output_dir = Path(args.output_dir)
+    used_names: set[str] = set()
+    total_points = 0
 
     for n, idx in enumerate(indices, start=1):
         item = dataset[idx]
@@ -259,28 +261,21 @@ def main() -> int:
         depth = infer_depth(model, image_rgb, args.process_res)
         depth = apply_metric_scale(depth, K, metric_scale)
         points, colors = depth_to_pointcloud(depth, mask, image_rgb, K)
-        if len(points):
-            all_points.append(points)
-            all_colors.append(colors)
+
         image_path = dataset.samples[idx]["image"]
-        print(f"  [{n}/{len(indices)}] {image_path}: {len(points)} points")
+        stem = Path(image_path).stem
+        name = f"{shape_id}_{stem}_points.ply"
+        if name in used_names:  # avoid overwriting duplicate image stems
+            name = f"{shape_id}_{stem}_{n}_points.ply"
+        used_names.add(name)
+        output = output_dir / name
+        write_ply(output, points, colors)
+        total_points += len(points)
+
+        print(f"  [{n}/{len(indices)}] {image_path}: {len(points)} points -> {output}")
         sys.stdout.flush()
 
-    if all_points:
-        points = np.concatenate(all_points, axis=0)
-        colors = np.concatenate(all_colors, axis=0)
-    else:
-        points = np.empty((0, 3), dtype=np.float64)
-        colors = np.empty((0, 3), dtype=np.uint8)
-
-    output = Path(args.output) if args.output else CODE_DIR / f"{shape_id}_points.ply"
-    write_ply(output, points, colors)
-
-    print(f"\nSaved {len(points)} points to {output}")
-    if len(points):
-        print(f"  X range: [{points[:, 0].min():.3f}, {points[:, 0].max():.3f}]")
-        print(f"  Y range: [{points[:, 1].min():.3f}, {points[:, 1].max():.3f}]")
-        print(f"  Z range: [{points[:, 2].min():.3f}, {points[:, 2].max():.3f}]")
+    print(f"\nSaved {len(indices)} PLY files ({total_points} points total) to {output_dir}")
     return 0
 
 
