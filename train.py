@@ -20,11 +20,7 @@ import argparse
 def main():
     parser = argparse.ArgumentParser(description="Anomaly Detection Pipeline")
     parser.add_argument(
-        "--mode",
-        type=str,
-        default="segment",
-        choices=["segment", "detect", "train"],
-        help="Pipeline stage to run",
+        "--mode",type=str,default="segment",choices=["segment", "detect", "train"],help="Pipeline stage to run",
     )
     args = parser.parse_args()
 
@@ -42,3 +38,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+# CUDA_VISIBLE_DEVICES=6 python -m segment.run_segmentation --checkpoint checkpoints/sam_vit_h_4b8939.pth --data_root /data/xje/datasets/brokenchairs180k/shapes --shape_filter shape_1127
+# CUDA_VISIBLE_DEVICES=6 python -m segment.run_segmentation --checkpoint checkpoints/sam_vit_h_4b8939.pth --data_root /data/xje/datasets/brokenchairs180k/shapes --shape_filter shape_1127 --overwrite
+# python -m segment.run_segmentation --checkpoint checkpoints/sam_vit_h_4b8939.pth --data_root /data/xje/datasets/brokenchairs180k/shapes --model_type vit_h --device cuda
