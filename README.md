@@ -98,11 +98,10 @@ pip install -e .
 Then, from this repo:
 
 ```bash
-python depth.py                                   # first shape, bird-view depth
+python depth.py                                   # first shape, RGB-aligned depth
 python depth.py --shape_filter shape_1127 --max_images 10
-python depth.py --render_view front                # depth from a front camera
-python depth.py --render_view original             # depth from the DA3 camera
-python depth.py --ply /path/to/existing_points.ply  # denoise + depth PNG only
+python depth.py --render_view bird                 # opt-in NEW viewpoint (not RGB-aligned)
+python depth.py --ply /path/to/existing_points.ply  # denoise + depth PNG
 ```
 
 All outputs go into `<code_dir>/tmp/` by default (`--output_dir` to override).
@@ -110,27 +109,40 @@ Each query image produces its **own** `<stem>_points.ply` plus a matching
 `<stem>_depth.png`; nothing is merged into a single cloud.
 
 `depth.py` uses `data/dataset.py` (`BrokenChairsDataset`) to load the RGB
-images and SAM masks, runs DA3 on each image to get BOTH depth and the
-predicted camera-to-world pose, resizes the depth back to the original image
-size, drops pixels outside the mask, back-projects with the camera intrinsics
-K only (RT / RT_ from a JSON are never used as input poses), then applies
-DA3's predicted c2w to put the points in the **world coordinate frame**. Each
-PLY has XYZ and RGB columns in that world frame. Use `--no_world` to keep the
-camera frame instead.
+images and SAM masks, runs DA3 on each image to get BOTH depth and the camera
+pose, resizes the depth back to the original image size, drops pixels outside
+the mask, back-projects with intrinsics K only (RT / RT_ from a JSON are never
+input poses), then puts the points in the **world coordinate frame** with the
+DA3 pose. Each PLY has XYZ and RGB columns in that world frame. Use
+`--no_world` to keep the camera frame instead.
 
-The depth PNG is not the raw model depth: it is re-rendered from the world
-points through a configurable camera pose with K (nearest Z per pixel).
-`--render_view` selects the pose: `original` = DA3's predicted camera,
-`bird` (default) = camera above the object centre looking down,
-`front` = camera along the predicted forward axis, `custom` = load a JSON with
-`c2w` (and optional `K`) via `--render_pose_json`. Colour is near=red/far=blue.
+**Pose convention (fixed):** DA3's `prediction.extrinsics` is a **world-to-
+camera (w2c)** matrix; the code inverts it once to c2w and uses the single
+convention `p_world = R @ p_cam + t` everywhere. Earlier versions treated
+w2c as c2w, which is why the rendered depth looked rotated/off.
+
+The depth PNG is rendered **from the point cloud** through a camera pose with
+K (nearest Z per pixel) — the default `--depth_source render`. `--render_view`
+selects the pose. The default `original` reuses the query camera, so the PNG
+is **pixel-aligned with the query RGB image**: points were back-projected from
+that image with K, so projecting them back with K lands on the same grid, and
+the canvas is kept at the original image size (no auto-expansion shift).
+`bird` (camera above the object), `front` (along the predicted forward axis)
+and `custom` (a JSON with `c2w` / optional `K` via `--render_pose_json`) are
+**opt-in NEW viewpoints** — those are intentionally not RGB-aligned and do
+auto-expand the canvas. Colour is near=red/far=blue.
+
+`--depth_source model` is an alternative that colours DA3's raw predicted
+depth (resampled to the RGB grid, cut by SAM mask) instead of rasterising the
+point cloud; it needs no pose and is also RGB-aligned.
 
 With `--ply`, no DA3 or GPU is needed: an existing ASCII PLY is denoised and
 its depth PNG rendered. Pass `--input_c2w_json {"c2w": [[...4x4...]]}` to first
 transform a camera-frame PLY into world coordinates (e.g. using a known c2w),
 then it is rendered with the chosen `--render_view`. Use `--image_size WxH`
-to override the default `2*cx x 2*cy` canvas; the canvas auto-expands so no
-points are cropped.
+to override the default `2*cx x 2*cy` canvas. On the `original` view the
+canvas stays at that size (RGB-aligned); on new viewpoints it auto-expands
+so no points are cropped.
 
 Default model is `depth-anything/DA3METRIC-LARGE`; its depth is converted to
 metric scale with `focal * depth / 300` using the focal length from K. Use
@@ -140,8 +152,9 @@ are ignored).
 
 Each image also produces `<shape_id>_<image_stem>_depth.png`, colour-coded so
 **near = red and far = blue** (masked-out pixels are black). Colouring uses
-the 2nd–98th percentiles of the valid depth values; pixels removed by
-denoising are also cleared from the depth image.
+the 2nd–98th percentiles of the valid depth values. In `model` mode the kept
+region is exactly the SAM mask; in `render` mode only pixels reached by the
+denoised point cloud are coloured.
 
 Isolated points are removed by default. The largest 3D connected component
 (voxel grid, `--voxel_size 0.02`) is taken as the object core; any point
