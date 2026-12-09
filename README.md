@@ -98,11 +98,10 @@ pip install -e .
 Then, from this repo:
 
 ```bash
-python depth.py                                   # first shape, bird-view depth
+python depth.py                                   # first shape, RGB-aligned depth
 python depth.py --shape_filter shape_1127 --max_images 10
-python depth.py --render_view front                # depth from a front camera
-python depth.py --render_view original             # depth from the DA3 camera
-python depth.py --ply /path/to/existing_points.ply  # denoise + depth PNG only
+python depth.py --depth_source render --render_view front  # re-render from points
+python depth.py --ply /path/to/existing_points.ply          # denoise + depth PNG
 ```
 
 All outputs go into `<code_dir>/tmp/` by default (`--output_dir` to override).
@@ -118,12 +117,19 @@ DA3's predicted c2w to put the points in the **world coordinate frame**. Each
 PLY has XYZ and RGB columns in that world frame. Use `--no_world` to keep the
 camera frame instead.
 
-The depth PNG is not the raw model depth: it is re-rendered from the world
-points through a configurable camera pose with K (nearest Z per pixel).
-`--render_view` selects the pose: `original` = DA3's predicted camera,
-`bird` (default) = camera above the object centre looking down,
+By default (`--depth_source model`) the depth PNG is **DA3's own predicted
+depth**, resampled to the RGB grid and cut by the SAM mask. It is therefore
+pixel-aligned with the RGB image and does **not** depend on the predicted
+extrinsics — use this when the camera pose looks off. Colour is
+near=red/far=blue.
+
+`--depth_source render` instead re-renders the world-frame points through a
+configurable camera pose with K (nearest Z per pixel); `--render_view` selects
+the pose: `original` = DA3's predicted camera,
+`bird` (default in that mode) = camera above the object centre looking down,
 `front` = camera along the predicted forward axis, `custom` = load a JSON with
-`c2w` (and optional `K`) via `--render_pose_json`. Colour is near=red/far=blue.
+`c2w` (and optional `K`) via `--render_pose_json`. This mode is also used by
+`--ply`, which has no DA3 depth available.
 
 With `--ply`, no DA3 or GPU is needed: an existing ASCII PLY is denoised and
 its depth PNG rendered. Pass `--input_c2w_json {"c2w": [[...4x4...]]}` to first
@@ -140,8 +146,9 @@ are ignored).
 
 Each image also produces `<shape_id>_<image_stem>_depth.png`, colour-coded so
 **near = red and far = blue** (masked-out pixels are black). Colouring uses
-the 2nd–98th percentiles of the valid depth values; pixels removed by
-denoising are also cleared from the depth image.
+the 2nd–98th percentiles of the valid depth values. In `model` mode the kept
+region is exactly the SAM mask; in `render` mode only pixels reached by the
+denoised point cloud are coloured.
 
 Isolated points are removed by default. The largest 3D connected component
 (voxel grid, `--voxel_size 0.02`) is taken as the object core; any point

@@ -22,7 +22,7 @@ Run from this repo (one PLY + one depth PNG per query image, all in tmp/)::
 
     python depth.py
     python depth.py --shape_filter shape_1127 --max_images 10
-    python depth.py --render_view front        # depth from a new camera pose
+    python depth.py --depth_source render --render_view front   # re-render
 
 Denoise and re-render an EXISTING PLY (no DA3 / no GPU needed)::
 
@@ -31,9 +31,11 @@ Denoise and re-render an EXISTING PLY (no DA3 / no GPU needed)::
 Each query image gets its own ``<shape_id>_<image_stem>_points.ply`` and
 ``<shape_id>_<image_stem>_depth.png`` under ``<code_dir>/tmp/`` (or
 ``--output_dir``).  No merged point cloud is written.  The PLY is in the
-**world frame** defined by DA3's predicted c2w; the depth PNG is rendered
-from a configurable camera pose (``--render_view``), so it always corresponds
-to the world-frame PLY.
+**world frame** defined by DA3's predicted c2w.  By default the depth PNG is
+DA3's own predicted depth, resampled to the source RGB grid and cut by the
+SAM mask, so it is pixel-aligned with the RGB image and needs no extrinsics.
+``--depth_source render`` instead rasterises the world-frame points through a
+configurable camera pose (``--render_view``) when another viewpoint is wanted.
 """
 
 from __future__ import annotations
@@ -485,6 +487,8 @@ def process_one_image(
     args: argparse.Namespace,
     c2w: np.ndarray | None = None,
     pose_scale: float = 1.0,
+    model_depth: np.ndarray | None = None,
+    mask: np.ndarray | None = None,
 ) -> None:
     """Transform to world frame, denoise, write one PLY + one depth PNG."""
     c2w = as_4x4(c2w) if c2w is not None else np.eye(4)
@@ -507,21 +511,39 @@ def process_one_image(
     write_ply(ply_path, world_points, colors)
 
     depth_msg = ""
+    depth_tag = ""
     if not args.no_depth_image:
-        render_pose, K_render = build_render_pose(
-            args.render_view, world_points, c2w, K, args.render_pose_json
-        )
-        depth, valid = render_depth_from_world(
-            world_points, render_pose, K_render, image_size
-        )
         png_path = unique_path(output_dir, f"{stem}_depth.png")
-        colorize_depth(depth, valid, png_path)
+        if (
+            getattr(args, "depth_source", "render") == "model"
+            and model_depth is not None
+            and mask is not None
+        ):
+            # DA3's own depth at the source view: resample to the RGB grid and
+            # keep only masked pixels.  Pixel-aligned with RGB, no extrinsics.
+            aligned = model_depth
+            if aligned.shape[:2] != mask.shape[:2]:
+                aligned = cv2.resize(
+                    aligned, (mask.shape[1], mask.shape[0]),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+            colorize_depth(aligned, mask > 0, png_path)
+            depth_tag = "DA3 depth (RGB-aligned)"
+        else:
+            render_pose, K_render = build_render_pose(
+                args.render_view, world_points, c2w, K, args.render_pose_json
+            )
+            depth, valid = render_depth_from_world(
+                world_points, render_pose, K_render, image_size
+            )
+            colorize_depth(depth, valid, png_path)
+            depth_tag = f"{args.render_view} view"
         depth_msg = f", depth -> {png_path}"
 
     print(
         f"  {basename}: {len(world_points)} points "
         f"({info.get('removed_points', 0)} isolated removed) "
-        f"[{args.render_view} view] -> {ply_path}{depth_msg}"
+        f"[{depth_tag or args.render_view + ' view'}] -> {ply_path}{depth_msg}"
     )
     sys.stdout.flush()
 
@@ -572,9 +594,16 @@ def main() -> int:
         help="WxH for --ply depth rendering (default: 2*cx x 2*cy from K)",
     )
     parser.add_argument(
+        "--depth_source", default="model", choices=["model", "render"],
+        help="Depth PNG source: 'model' = DA3 predicted depth resampled to RGB "
+             "size and masked by SAM (pixel-aligned, default); 'render' = "
+             "rasterise the world-frame point cloud through --render_view",
+    )
+    parser.add_argument(
         "--render_view", default="bird",
         choices=["original", "bird", "front", "custom"],
-        help="Camera pose for the depth PNG (default: bird = above the object)",
+        help="Camera pose for the depth PNG when --depth_source render "
+             "(default: bird = above the object)",
     )
     parser.add_argument(
         "--render_pose_json", default=None,
@@ -674,7 +703,11 @@ def main() -> int:
     )
     print(f"Model: {args.model} on {args.device}; metric scaling: {metric_scale}")
     print(f"Intrinsics K (only, for backprojection):\n{K}")
-    print(f"Depth PNG view: {args.render_view}; outputs in {output_dir}")
+    depth_desc = (
+        "DA3 model depth (RGB-aligned)" if args.depth_source == "model"
+        else f"{args.render_view} view (re-rendered)"
+    )
+    print(f"Depth PNG source: {depth_desc}; outputs in {output_dir}")
 
     model = build_model(args)
 
@@ -695,7 +728,7 @@ def main() -> int:
         print(f"  [{n}/{len(indices)}] {image_path}")
         process_one_image(
             points, colors, K, mask.shape[:2], output_dir, basename, args,
-            c2w=c2w, pose_scale=pose_scale,
+            c2w=c2w, pose_scale=pose_scale, model_depth=depth, mask=mask,
         )
 
     print(f"\nDone. {len(indices)} independent PLY files in {output_dir}")
