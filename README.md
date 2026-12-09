@@ -81,3 +81,36 @@ python test.py --checkpoint /path/to/sam_vit_h_4b8939.pth
 Use `--images_root`, `--annotations_root`, `--model_type`, `--device`, and
 `--num_per_folder` to override the defaults. Add `--keep_masks` to inspect
 the temporary prediction masks instead of deleting them.
+
+## Step 2 — DA3 depth and point cloud (prototype, one shape)
+
+Install Depth Anything 3 (official repo):
+
+```bash
+git clone https://github.com/ByteDance-Seed/Depth-Anything-3.git
+cd Depth-Anything-3
+pip install "xformers" "torch>=2" torchvision
+pip install -e .
+# China mirror if Hugging Face is unreachable:
+# export HF_ENDPOINT=https://hf-mirror.com
+```
+
+Then, from this repo:
+
+```bash
+python depth.py                                   # first shape with masks
+python depth.py --shape_filter shape_1127 --max_images 10
+```
+
+`depth.py` uses `data/dataset.py` (`BrokenChairsDataset`) to load the RGB
+images and SAM masks, runs DA3 on each image, resizes the predicted depth
+back to the original image size, drops pixels outside the mask, and
+back-projects with the camera intrinsics K only (RT / RT_ are not used). The
+output is `<shape_id>_points.ply` in the code directory, with XYZ and RGB
+columns, in the camera coordinate frame.
+
+Default model is `depth-anything/DA3METRIC-LARGE`; its depth is converted to
+metric scale with `focal * depth / 300` using the focal length from K. Use
+`--no_metric_scale` to keep raw output, `--model` to pick another DA3
+checkpoint, and `--intrinsics_json` to load a different K (RT/RT_ in the JSON
+are ignored).
