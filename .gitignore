@@ -16,3 +16,5 @@ env/
 Thumbs.db
 sam_pred_masks_*/
 *_points.ply
+*_depth.png
+tmp/

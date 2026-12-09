@@ -100,15 +100,24 @@ Then, from this repo:
 ```bash
 python depth.py                                   # first shape with masks
 python depth.py --shape_filter shape_1127 --max_images 10
+python depth.py --ply /path/to/existing_points.ply  # denoise + depth PNG only
 ```
+
+All outputs go into `<code_dir>/tmp/` by default (`--output_dir` to override).
+Each query image produces its **own** `<stem>_points.ply` plus a matching
+`<stem>_depth.png`; nothing is merged into a single cloud.
 
 `depth.py` uses `data/dataset.py` (`BrokenChairsDataset`) to load the RGB
 images and SAM masks, runs DA3 on each image, resizes the predicted depth
 back to the original image size, drops pixels outside the mask, and
 back-projects with the camera intrinsics K only (RT / RT_ are not used). Each
-query image produces its own `<shape_id>_<image_stem>_points.ply` in the code
-directory (or `--output_dir`), with XYZ and RGB columns, in the camera
-coordinate frame. Point clouds from different images are not merged.
+PLY has XYZ and RGB columns, in the camera coordinate frame.
+
+With `--ply`, no DA3 or GPU is needed: an existing ASCII PLY is denoised and
+its depth PNG is rendered directly from the (denoised) points via K, so the
+PNG always corresponds to the PLY. Use `--image_size WxH` if the point scale
+does not match the default `2*cx x 2*cy`; the depth canvas auto-expands so no
+points are cropped.
 
 Default model is `depth-anything/DA3METRIC-LARGE`; its depth is converted to
 metric scale with `focal * depth / 300` using the focal length from K. Use
@@ -121,9 +130,11 @@ Each image also produces `<shape_id>_<image_stem>_depth.png`, colour-coded so
 the 2nd–98th percentiles of the valid depth values; pixels removed by
 denoising are also cleared from the depth image.
 
-Isolated point clusters are removed by default with a 3D voxel
-connected-component filter (`--voxel_size 0.02`, `--min_cluster_voxels 20`,
-in point-coordinate units). Small components are discarded while the object
-and its larger parts are kept; the largest component is always retained. This
-requires `scipy` (`pip install -r requirements.txt`). Disable with
-`--no_denoise`, or tune the two thresholds if a real part is being removed.
+Isolated points are removed by default. The largest 3D connected component
+(voxel grid, `--voxel_size 0.02`) is taken as the object core; any point
+farther than `--max_dist_to_core` (default `0.5`, point-coordinate units) from
+it is dropped — this also removes large-but-distant floating clusters that a
+pure size filter misses. Small parts close to the core (thin legs, etc.) are
+kept, and the core is never removed entirely. Requires `scipy`
+(`pip install -r requirements.txt`). Disable with `--no_denoise`, or lower
+`--max_dist_to_core` if distant specks remain.
