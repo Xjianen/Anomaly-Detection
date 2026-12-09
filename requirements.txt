@@ -1,5 +1,6 @@
 segment-anything
 opencv-python
 numpy
+scipy
 torch
 torchvision

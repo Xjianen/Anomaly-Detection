@@ -115,3 +115,15 @@ metric scale with `focal * depth / 300` using the focal length from K. Use
 `--no_metric_scale` to keep raw output, `--model` to pick another DA3
 checkpoint, and `--intrinsics_json` to load a different K (RT/RT_ in the JSON
 are ignored).
+
+Each image also produces `<shape_id>_<image_stem>_depth.png`, colour-coded so
+**near = red and far = blue** (masked-out pixels are black). Colouring uses
+the 2nd–98th percentiles of the valid depth values; pixels removed by
+denoising are also cleared from the depth image.
+
+Isolated point clusters are removed by default with a 3D voxel
+connected-component filter (`--voxel_size 0.02`, `--min_cluster_voxels 20`,
+in point-coordinate units). Small components are discarded while the object
+and its larger parts are kept; the largest component is always retained. This
+requires `scipy` (`pip install -r requirements.txt`). Disable with
+`--no_denoise`, or tune the two thresholds if a real part is being removed.

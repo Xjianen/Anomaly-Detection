@@ -23,7 +23,10 @@ Run from this repo::
     python depth.py --shape_filter shape_1127 --max_images 10
 
 Each image gets its own PLY in the code directory, named
-``<shape_id>_<image_stem>_points.ply``.
+``<shape_id>_<image_stem>_points.ply``, plus a colour-coded depth PNG named
+``<shape_id>_<image_stem>_depth.png`` (near = red, far = blue).  Isolated
+point clusters are removed with a 3D voxel connected-component filter before
+both outputs are written.
 """
 
 from __future__ import annotations
@@ -99,7 +102,7 @@ def depth_to_pointcloud(
     mask: np.ndarray,
     image_rgb: np.ndarray,
     K: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Back-project masked pixels to camera coordinates.
 
     Args:
@@ -111,6 +114,7 @@ def depth_to_pointcloud(
     Returns:
         points: (N, 3) float array in camera coordinates (X, Y, Z).
         colors: (N, 3) uint8 RGB colours.
+        ys, xs: pixel rows/columns of the points, for the depth image.
     """
     h, w = mask.shape[:2]
     if image_rgb.shape[:2] != (h, w):
@@ -130,7 +134,92 @@ def depth_to_pointcloud(
     y = (ys.astype(np.float64) - cy) * z / fy
     points = np.stack([x, y, z], axis=-1)
     colors = image_rgb[valid]
-    return points, colors
+    return points, colors, ys, xs
+
+
+def remove_isolated_points(
+    points: np.ndarray,
+    voxel_size: float = 0.02,
+    min_cluster_voxels: int = 20,
+) -> tuple[np.ndarray, dict]:
+    """Keep only 3D voxel components large enough to be part of the object.
+
+    Points are bucketed into a 3D grid and 26-connected components are
+    labelled.  Components smaller than ``min_cluster_voxels`` are treated as
+    isolated noise.  If no component reaches the threshold, the largest one
+    is kept so that a small object is never removed entirely.
+
+    ``voxel_size`` is in the same units as the point coordinates (metres when
+    metric scaling is enabled).
+
+    Returns:
+        keep: boolean array, True for points to retain.
+        info: statistics for logging.
+    """
+    if len(points) == 0:
+        return np.zeros(0, dtype=bool), {"components": 0, "kept_components": 0}
+
+    try:
+        from scipy import ndimage
+    except ImportError as exc:  # pragma: no cover - depends on server env
+        raise RuntimeError(
+            "Denoising needs scipy: pip install scipy (or use --no_denoise)"
+        ) from exc
+
+    origin = points.min(axis=0)
+    idx = np.floor((points - origin) / voxel_size).astype(np.int64)
+    shape = tuple(int(v) + 1 for v in idx.max(axis=0))
+    grid = np.zeros(shape, dtype=bool)
+    grid[tuple(idx.T)] = True
+
+    labels, n_components = ndimage.label(
+        grid, structure=np.ones((3, 3, 3), dtype=bool)
+    )
+    sizes = np.bincount(labels.ravel())
+    sizes[0] = 0  # background
+    keep_voxel = sizes >= min_cluster_voxels
+    if not keep_voxel.any():
+        keep_voxel[int(np.argmax(sizes))] = True
+
+    point_labels = labels[tuple(idx.T)]
+    keep = keep_voxel[point_labels]
+    info = {
+        "components": int(n_components),
+        "kept_components": int(keep_voxel.sum()),
+        "removed_points": int((~keep).sum()),
+    }
+    return keep, info
+
+
+def colorize_depth(
+    depth: np.ndarray,
+    keep_mask: np.ndarray,
+    path: Path,
+    lower_pct: float = 2.0,
+    upper_pct: float = 98.0,
+) -> None:
+    """Write a depth PNG: near = red, far = blue; discarded pixels = black."""
+    h, w = depth.shape[:2]
+    out = np.zeros((h, w, 3), dtype=np.uint8)
+    valid = keep_mask & np.isfinite(depth) & (depth > 0)
+    if valid.any():
+        d = depth[valid]
+        lo, hi = np.percentile(d, [lower_pct, upper_pct])
+        if not np.isfinite(hi) or hi <= lo:
+            hi = lo + 1e-6
+        norm = np.clip((d - lo) / (hi - lo), 0.0, 1.0)
+        # JET: 0=blue, 255=red -> invert so near depth maps to red.
+        jet_bgr = cv2.applyColorMap(
+            (255.0 * (1.0 - norm)).astype(np.uint8), cv2.COLORMAP_JET
+        )
+        jet_rgb = jet_bgr.reshape(-1, 3)[:, ::-1]  # BGR -> RGB
+        out[valid] = jet_rgb
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # cv2.imwrite silently fails on non-ASCII paths on Windows; imencode+tofile works.
+    ok, encoded = cv2.imencode(".png", out[:, :, ::-1])  # RGB -> BGR
+    if not ok:
+        raise RuntimeError(f"Could not encode depth PNG: {path}")
+    encoded.tofile(str(path))
 
 
 def write_ply(path: Path, points: np.ndarray, colors: np.ndarray) -> None:
@@ -203,7 +292,29 @@ def main() -> int:
     parser.add_argument(
         "--output_dir",
         default=str(CODE_DIR),
-        help="Directory for per-image PLY files (default: code directory)",
+        help="Directory for per-image PLY/PNG files (default: code directory)",
+    )
+    parser.add_argument(
+        "--no_denoise",
+        action="store_true",
+        help="Do not remove isolated point clusters",
+    )
+    parser.add_argument(
+        "--voxel_size",
+        type=float,
+        default=0.02,
+        help="3D voxel size for denoising, in point-coordinate units",
+    )
+    parser.add_argument(
+        "--min_cluster_voxels",
+        type=int,
+        default=20,
+        help="Components with fewer voxels are considered isolated noise",
+    )
+    parser.add_argument(
+        "--no_depth_image",
+        action="store_true",
+        help="Do not write the colour-coded depth PNG",
     )
     args = parser.parse_args()
 
@@ -260,7 +371,26 @@ def main() -> int:
 
         depth = infer_depth(model, image_rgb, args.process_res)
         depth = apply_metric_scale(depth, K, metric_scale)
-        points, colors = depth_to_pointcloud(depth, mask, image_rgb, K)
+        if depth.shape != mask.shape[:2]:
+            depth = cv2.resize(
+                depth,
+                (mask.shape[1], mask.shape[0]),
+                interpolation=cv2.INTER_LINEAR,
+            )
+        points, colors, ys, xs = depth_to_pointcloud(depth, mask, image_rgb, K)
+
+        denoise_info = {}
+        if not args.no_denoise and len(points):
+            keep, denoise_info = remove_isolated_points(
+                points, args.voxel_size, args.min_cluster_voxels
+            )
+            points, colors = points[keep], colors[keep]
+            # Apply the same point filter to the depth image pixels.
+            point_mask = np.zeros(mask.shape[:2], dtype=bool)
+            point_mask[ys[keep], xs[keep]] = True
+        else:
+            point_mask = np.zeros(mask.shape[:2], dtype=bool)
+            point_mask[ys, xs] = True
 
         image_path = dataset.samples[idx]["image"]
         stem = Path(image_path).stem
@@ -272,10 +402,24 @@ def main() -> int:
         write_ply(output, points, colors)
         total_points += len(points)
 
-        print(f"  [{n}/{len(indices)}] {image_path}: {len(points)} points -> {output}")
+        if not args.no_depth_image:
+            depth_png = output_dir / f"{shape_id}_{stem}_depth.png"
+            colorize_depth(depth, point_mask, depth_png)
+            depth_msg = f", depth -> {depth_png}"
+        else:
+            depth_msg = ""
+
+        removed = denoise_info.get("removed_points", 0)
+        print(
+            f"  [{n}/{len(indices)}] {image_path}: {len(points)} points "
+            f"({removed} isolated removed) -> {output}{depth_msg}"
+        )
         sys.stdout.flush()
 
-    print(f"\nSaved {len(indices)} PLY files ({total_points} points total) to {output_dir}")
+    print(
+        f"\nSaved {len(indices)} PLY files ({total_points} points total) "
+        f"to {output_dir}"
+    )
     return 0
 
 
