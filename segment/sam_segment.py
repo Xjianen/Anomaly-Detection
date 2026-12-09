@@ -166,6 +166,11 @@ class SAMSegmenter:
         final = (combined * 255).astype(np.uint8)
         final = self._morphological_cleanup(final)
 
+        # --- 10. Remove disconnected shadow blobs ---
+        # Only touches small components (< 30% of body area) that are
+        # mostly shadow-coloured.  Chair body is never filtered.
+        final = self._remove_shadow_blobs(final, image, gray)
+
         return final
 
     def segment_file(self, image_path: str, output_path: str) -> bool:
@@ -217,6 +222,60 @@ class SAMSegmenter:
         for i in range(1, num_labels):
             if stats[i, cv2.CC_STAT_AREA] >= min_area:
                 result[labels == i] = 255
+        return result
+
+    def _remove_shadow_blobs(
+        self, mask: np.ndarray, image: np.ndarray, gray: np.ndarray
+    ) -> np.ndarray:
+        """Remove disconnected shadow blobs, preserving the chair body.
+
+        Finds the largest connected component (chair body) and never
+        touches it.  For every other component smaller than 30% of the
+        body area, checks the shadow colour ratio — if > 60% of its
+        pixels match the shadow signature, the blob is removed.
+
+        This safely removes stray shadow patches at the chair base
+        without ever deleting grey/dark chair parts that belong to the
+        main silhouette.
+        """
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+        if num_labels <= 2:
+            return mask
+
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        largest_area = max(areas)
+
+        r_full = image[:, :, 0].astype(np.int16)
+        g_full = image[:, :, 1].astype(np.int16)
+        b_full = image[:, :, 2].astype(np.int16)
+        ch_diff_full = np.maximum(np.maximum(r_full, g_full), b_full) - np.minimum(
+            np.minimum(r_full, g_full), b_full
+        )
+
+        result = mask.copy()
+        for i in range(1, num_labels):
+            area = stats[i, cv2.CC_STAT_AREA]
+            if area == largest_area:
+                continue
+            if area > largest_area * 0.30:
+                continue
+
+            region = labels == i
+            region_ch = ch_diff_full[region]
+            region_gray = gray[region]
+
+            shadow_ratio = (
+                (
+                    (region_ch < self.shadow_channel_diff)
+                    & (region_gray > self.shadow_gray_low)
+                    & (region_gray < self.shadow_gray_high)
+                ).sum()
+                / max(region.sum(), 1)
+            )
+
+            if shadow_ratio > 0.60:
+                result[region] = 0
+
         return result
 
     @staticmethod
