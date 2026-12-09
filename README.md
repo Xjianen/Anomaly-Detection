@@ -62,3 +62,22 @@ The segmenter removes shadows by colour analysis after SAM masking:
 - **Chair**: everything else within SAM masks → kept
 
 Parameters are adjustable in `SAMSegmenter.__init__`.
+
+### Foreground mIoU evaluation
+
+`data_loader.py` collects up to 100 `*_anomaly.png` images per folder under
+`images_root`, maps each `render_...` name to `seg_new_...` in
+`annotations_root`, and decodes the colour annotation mask (0,0,0 =
+background, everything else = foreground).
+
+`test.py` runs the same SAM segmenter on each original image, writes the
+temporary prediction masks inside the repo (deleted after evaluation), and
+computes binary background/foreground mIoU:
+
+```bash
+python test.py --checkpoint /path/to/sam_vit_h_4b8939.pth
+```
+
+Use `--images_root`, `--annotations_root`, `--model_type`, `--device`, and
+`--num_per_folder` to override the defaults. Add `--keep_masks` to inspect
+the temporary prediction masks instead of deleting them.
