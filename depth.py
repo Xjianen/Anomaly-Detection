@@ -564,7 +564,7 @@ def main() -> int:
         help="Limit the number of images processed within the shape",
     )
     parser.add_argument(
-        "--model", default="depth-anything/DA3METRIC-LARGE",
+        "--model", default="weights/DA3METRIC-LARGE",
         help="DA3 Hugging Face repo or preset name (e.g. da3metric-large)",
     )
     parser.add_argument("--device", default="cuda")
@@ -737,3 +737,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+# CUDA_VISIBLE_DEVICES=7 python depth.py --shape_filter shape_1127 --max_images 10

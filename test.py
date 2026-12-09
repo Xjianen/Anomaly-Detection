@@ -27,7 +27,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from data_loader import (
+from data.data_loader import (
     DEFAULT_ANNOTATIONS_ROOT,
     DEFAULT_IMAGES_ROOT,
     collect_samples,
