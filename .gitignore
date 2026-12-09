@@ -11,6 +11,7 @@ env/
 *.pth
 *.ckpt
 *.pt
+*.ply
 .ipynb_checkpoints/
 .DS_Store
 Thumbs.db
