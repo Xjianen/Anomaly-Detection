@@ -7,14 +7,16 @@ dual-depth pipeline:
     stage 1 (this script): for every query image under
       ``<data_root>/images/<bucket>/render_<model>_..._<anomaly|normal>.png``
       run Depth Anything 3 (DA3) to predict a metric depth map, cut it by the
-      SAM foreground mask, and save it as a uint8 PNG next to the annotations:
+      SAM foreground mask, and save it next to the annotations:
 
           <data_root>/annotations/<bucket>/depth_query_<key>.png
 
       ``key`` = query filename minus the ``render_`` prefix (same convention as
-      ``info_<key>.json`` / ``mask_new_<key>.png``).  The PNG stores the depth
-      pseudo-colour used by training, generated with per-image percentile
-      normalisation so it is scale-free by construction.
+      ``info_<key>.json`` / ``mask_new_<key>.png``).  Default format: uint16
+      PNG with the depth in MILLIMETRES (0 = background) so the training
+      loader can do metric scale alignment against the 3DGS reference depth
+      (turbo pseudocolour, [2,5] metres).  ``--u8`` switches back to the
+      legacy percentile-encoded uint8 format.
 
     stage 2 (train.py): dual-depth anomaly training / evaluation, see there.
 
@@ -133,6 +135,9 @@ def main():
                         help="log failures and continue instead of aborting")
     parser.add_argument("--no_mask", action="store_true",
                         help="skip SAM-mask filtering (keep full-frame depth)")
+    parser.add_argument("--u8", action="store_true",
+                        help="legacy output: percentile-encoded uint8 PNG "
+                             "instead of uint16 millimetres")
     parser.add_argument("--intrinsics_json", type=str, default=None,
                         help="optional JSON with 'K' to replace DEFAULT_K")
     args = parser.parse_args()
@@ -203,21 +208,25 @@ def main():
                 else:
                     print(f"  [warn] no SAM mask for {key}; keeping full frame")
 
-            # Scale-free per-image depth encoding.  Normalising each image
-            # separately ALSO removes the query/reference absolute-scale
-            # mismatch; the dataset loader additionally supports explicit
-            # robust scale alignment (see data/dataset_depth.py).
+            # Metric storage: uint16 millimetres (0 = background) so the
+            # training loader can align scales in the METRIC domain against
+            # the 3DGS reference (turbo, [2,5] m).  --u8 keeps the legacy
+            # percentile-encoded uint8 format for quick visual checks.
             d_masked = np.where(keep & (d > 0), d, 0.0)
             valid = d_masked > 0
             if not valid.any():
                 raise RuntimeError("empty depth after mask filtering")
-            lo, hi = np.percentile(d_masked[valid], [2.0, 98.0])
-            if hi <= lo:
-                hi = lo + 1e-6
-            norm = np.clip((d_masked - lo) / (hi - lo), 0.0, 1.0)
-            depth_u8 = (norm * 255.0).astype(np.uint8)  # 0 = background
+            if args.u8:
+                lo, hi = np.percentile(d_masked[valid], [2.0, 98.0])
+                if hi <= lo:
+                    hi = lo + 1e-6
+                norm = np.clip((d_masked - lo) / (hi - lo), 0.0, 1.0)
+                out_img = (norm * 255.0).astype(np.uint8)
+            else:
+                mm = np.clip(np.rint(d_masked * 1000.0), 0, 65535)
+                out_img = mm.astype(np.uint16)
 
-            imwrite_unicode(out_path, depth_u8)
+            imwrite_unicode(out_path, out_img)
             n_done += 1
             if (n_done % 50) == 0:
                 print(f"  [{n_done}] {bucket}/{filename}")

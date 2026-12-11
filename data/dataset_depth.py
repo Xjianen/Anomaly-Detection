@@ -13,24 +13,25 @@ cross-modal (depth pseudocolor vs RGB) but same-modality (depth vs depth).
 Scale mismatch and how it is handled
 ------------------------------------
 The 3DGS reference depth and the DA3 query depth DO NOT share an absolute
-scale: the renderer writes its own depth units and DA3's metric head has a
-scale ambiguity relative to it.  Three layers of protection:
+scale: the renderer encodes depth via the turbo colormap over [near, far] =
+[2, 5] metres (see the user-provided render code), while DA3's metric head
+has its own scale.  Layers of protection:
 
-1. **Per-image percentile encoding (segmentation.py)** — each stored depth
-   PNG is already normalised to [0, 255] over its own object pixels, which
-   removes the absolute-scale difference by construction.
+1. **Metric decoding (this file)** — the turbo pseudocolour reference is
+   decoded back to METRES via a nearest-neighbour lookup in the embedded
+   turbo table; the DA3 query depth is stored as uint16 millimetres (0 =
+   background), so both sides carry true metric values.
 
-2. **Robust scale alignment (this file, default ON)** — before that
-   normalisation is even relied upon, ``align_scale`` optionally estimates a
-   single multiplicative factor ``s`` so that the query depth distribution
-   matches the reference over the object region (median-of-ratios with
-   trimming, robust to the anomalous pixels that differ between the two
-   views).  The aligned query is ``s * d_query``.
+2. **Robust scale alignment (default ON)** — ``align_scale`` estimates one
+   multiplicative factor ``s`` from the ratio d_ref/d_qry over co-valid
+   pixels (trimmed median, robust to the anomalous region), giving
+   ``s * d_query`` in the reference's metric scale.
 
-3. **Percentile re-normalisation (this file, default ON)** — both aligned
-   depth maps are re-normalised with their joint 2–98 percentiles so the
-   network always sees a comparable value range regardless of any residual
-   offset/scale error.
+3. **Percentile re-normalisation (default ON)** — both aligned depth maps
+   are re-normalised with their joint 2–98 percentiles so the network sees
+   a comparable [0,1] value range regardless of residual offset errors.
+   Legacy uint8 query files (percentile-encoded) are auto-detected and
+   mapped onto the same [near, far] band.
 
 Both modality tensors are replicated to 3 channels (grayscale -> RGB) so the
 ImageNet-pretrained ResNet18 front-end (3-channel input) works unchanged and
@@ -81,47 +82,160 @@ def query_key(filename):
 
 
 # ---------------------------------------------------------------------------
-# Depth normalisation / scale alignment
+# Depth decoding
 # ---------------------------------------------------------------------------
-def decode_depth_u8(img_u8):
-    """depth_query_*.png (uint8, 0=background) -> float in [0,1], bg=0."""
-    if img_u8 is None:
+# Turbo colormap table (256x3 RGB), generated with matplotlib's 'turbo' cmap
+# and embedded as base64 so the training server does not need matplotlib.
+# The 3DGS reference renderer (user-provided code) does:
+#     normalized = (far - depth) / (far - near),  near=2.0, far=5.0 [metres]
+#     rgb = turbo(normalized) -> stored as BGR with background = [0,0,0]
+# Real saved PNGs have a WHITE background (a black->white pass was applied
+# when saving), so BOTH pure-white and pure-black are treated as background.
+_TURBO_B64 = (
+    "MBI7MRVCMhhKNBtRNR5YNiFfNyNlOCZsOSlyOix5Oy9/PDKFPDWLPTeRPjqWPz2cQEChQEOmQUWr"
+    "QUiwQku1Q066Q1C+Q1PCRFbHRFjLRVvORV7SRWDWRWPZRmbdRmjgRmvjRm3mRnDoRnPrRnXtRnjw"
+    "RnryRn30Rn/2RoL4RYT5RYf7RYn8RIz9Q479QpH+QZP+QJb+P5j+Ppv+PJ39O6D8OaL8OKX7Nqj5"
+    "NKr4M6z2Ma/1L7HzLbTxK7bvKrntKLvrJr3pJcDmI8LkIcThIMbfHsncHcvaHM3XG8/UGtHSGdPP"
+    "GNXMGNfKF9nHF9rEF9zCF96/GOC9GOG6GeO4GuS2G+W0HeexHuivIOmsIuupJOymJ+2jKe6gLO+d"
+    "L/CaMvGXNfOUOPSRO/SNP/WKQvaHRveDSviATfl8Ufl5Vfp2WftyXftvYfxsZfxoaf1lbf1icf1f"
+    "dP5ceP5ZfP5WgP5ThP5Qh/5Ni/5Ljv5Ikv5Glf5EmP5Cm/1Anv0+ofw9pPw7pvs6qfs5rPo3rvk3"
+    "sfg2s/g1tvc1ufU0u/Q0vvM0wPIzw/Ezxe8zyO4zyu0zzes0z+o00eg01Oc11uU12OM12uI23eA2"
+    "39424dw349o35dg459c46NU46tM57NE57c8578058Ms68sg688Y69MQ69sI698A5+L45+bw5+bo4"
+    "+rc3+7U3+7M2/LA1/K40/asz/aky/aYx/aMw/qEv/p4u/pst/pgs/ZUr/ZIp/Y8o/Ywn/Ikm/IYk"
+    "+4Mj+4Ai+n0g+nof+Xce+HQc93Eb924a9msY9WgX9GUU82MV8mAU8V0T71oR7lgQ7VUP7FIO6lAN"
+    "6U0N6EsM5kkL5UYK40QK4kIJ4EAI3j4I3TwH2zoH2TgG1zYG1jQF1DIF0jAF0C8Ezi0EyysDySkD"
+    "xygDxSYCwyQCwCMCviECux8BuR4BthwBtBsBsRkBrhgBrBYBqRUBphQBoxIBoBEBnRABmg4Blw0B"
+    "lAwBkQsBjgoBiwkBhwgBhAcBgQYCfQUCegQC"
+)
+
+
+def _turbo_table():
+    """256x3 uint8 RGB turbo table (decoded once, cached)."""
+    import base64
+    tbl = np.frombuffer(base64.b64decode(_TURBO_B64), np.uint8)
+    tbl = tbl.reshape(256, 3).copy()
+    # verify against known endpoint colours of matplotlib turbo
+    assert tbl[0].tolist() == [48, 18, 59], "turbo table corrupted"
+    assert tbl[255].tolist() == [122, 4, 2], "turbo table corrupted"
+    return tbl
+
+
+_TURBO = None  # lazy cache
+
+
+# Default depth range of the 3DGS reference renderer (metres).
+REF_NEAR = 2.0
+REF_FAR = 5.0
+
+
+def decode_reference_turbo(img_bgr, near=REF_NEAR, far=REF_FAR):
+    """3DGS turbo pseudocolour reference -> metric depth map (metres).
+
+    Follows the user-provided render code exactly:
+        normalized = (far - depth) / (far - near)   # near=small norm=blue end?
+        No: turbo(normalized) with normalized = (far - depth)/(far-near),
+        so normalized 0 -> depth = far (deep blue), 1 -> depth = near (red).
+        => depth = far - normalized * (far - near).
+
+    Background detection: turbo colours are saturated (channel spread >=
+    ~40 for every entry), while the saved backgrounds are pure WHITE (>= 245
+    on every channel; the files on disk had black->white applied) or pure
+    BLACK (original renderer output).  Pixels outside both, or whose nearest
+    turbo entry is farther than `` match_tol``, also count as background.
+    NOTE: pixels are compared to the table in RGB order (cv2 loads BGR).
+
+    Returns (depth_m [H,W] float32, fg_mask [H,W] bool).
+    """
+    global _TURBO
+    if _TURBO is None:
+        _TURBO = _turbo_table()
+    if img_bgr is None:
+        return None, None
+    img = img_bgr
+    if img.ndim == 2:  # already grayscale (unexpected for turbo, tolerate)
+        gray = img.astype(np.float32) / 255.0
+        depth = far - gray * (far - near)
+        return depth, img > 0
+    if img.shape[-1] == 4:  # RGBA -> alpha-composite onto black
+        alpha = img[..., 3:4].astype(np.float32) / 255.0
+        img = (img[..., :3].astype(np.float32) * alpha).astype(np.uint8)
+    img = img[..., :3]
+
+    f = img.astype(np.int32)          # HxWx3, any channel order is fine for
+    mn, mx = f.min(axis=-1), f.max(axis=-1)
+    white = np.all(f >= 245, axis=-1)
+    black = np.all(f <= 8, axis=-1)
+    saturated = (mx - mn) >= 30       # turbo entries all have spread >= 41
+    fg = (~white) & (~black) & saturated
+
+    depth = np.zeros(img.shape[:2], np.float32)
+    if fg.any():
+        px = f[fg][:, ::-1]           # [N,3] BGR -> RGB (turbo table is RGB)
+        diff = px[:, None, :] - _TURBO[None, :, :]  # [N,256,3]
+        d2 = (diff.astype(np.int32) ** 2).sum(-1)   # [N,256]
+        idx = d2.argmin(1)
+        dmin = np.sqrt(d2.min(1))
+        good = dmin <= 30.0           # only trust close colormap matches
+        nrm = np.zeros(len(px), np.float32)
+        nrm[good] = idx[good] / 255.0
+        depth[fg] = far - nrm * (far - near)
+        # re-mark far-off colours as background (unravel flat indices)
+        bad_flat = ~good
+        if bad_flat.any():
+            bad_r, bad_c = np.unravel_index(np.flatnonzero(fg)[bad_flat], depth.shape)
+            depth[bad_r, bad_c] = 0.0
+            fg[bad_r, bad_c] = False
+    return depth, fg
+
+
+def decode_query_depth(img, u16_mm=True):
+    """Query depth PNG -> metric depth map (metres).
+
+    Two supported storage formats produced by segmentation.py:
+      - uint16 PNG, depth in millimetres, 0 = background (current default)
+      - uint8 PNG, percentile-encoded [0,255], 0 = background (legacy);
+        decoded to metres with the same near/far band as the reference so
+        the two are comparable.  The format is auto-detected from the dtype.
+    """
+    if img is None:
         return None
-    if img_u8.ndim == 3:
-        img_u8 = img_u8.max(axis=-1)
-    return img_u8.astype(np.float32) / 255.0
+    if img.ndim == 3:
+        if img.shape[-1] == 4:
+            alpha = img[..., 3:4].astype(np.float32) / 255.0
+            img = (img[..., :3].astype(np.float32) * alpha).astype(np.uint8)
+        img = img.max(axis=-1)
+    if img.dtype == np.uint16:
+        return img.astype(np.float32) / 1000.0   # mm -> m
+    # legacy uint8: percentile-encoded, map onto the reference depth band
+    frac = img.astype(np.float32) / 255.0
+    return REF_FAR - frac * (REF_FAR - REF_NEAR)
 
 
-def load_reference_depth(path):
-    """3DGS/Blender reference depth view -> float in [0,1].
+def load_reference_depth(path, near=REF_NEAR, far=REF_FAR):
+    """3DGS turbo reference PNG -> (metric depth [m], foreground mask).
 
-    Reference views may be stored either as grayscale depth renders, RGB
-    pseudocolour or RGBA with transparent background.  Convert any of them to
-    a single-channel value map in [0, 1]; background (pure black or
-    transparent) becomes 0.
+    Kept for backwards compatibility: returns only the depth map
+    (background = 0 metres).
     """
     img = imread_unicode(path, cv2.IMREAD_UNCHANGED)
     if img is None:
         raise FileNotFoundError(f"reference depth not found: {path}")
-    if img.ndim == 3 and img.shape[-1] == 4:
-        alpha = img[..., 3:4].astype(np.float32) / 255.0
-        img = (img[..., :3].astype(np.float32) * alpha).astype(np.uint8)
-    if img.ndim == 3:
-        img = img.max(axis=-1)
-    return img.astype(np.float32) / 255.0
+    depth, fg = decode_reference_turbo(img, near=near, far=far)
+    return np.where(fg, depth, 0.0).astype(np.float32)
 
 
-def align_scale(d_ref, d_qry, trim=0.1):
+def align_scale(d_ref, d_qry, trim=0.1, d_max=None):
     """Robust multiplicative scale alignment of the query depth to the ref.
 
-    Both inputs are float maps in [0, 1] with 0 = background.  The scale
-    factor is estimated from the ratio d_ref/d_qry over pixels where BOTH are
-    valid (>0), using a trimmed median (default: drop the lowest 10% and the
-    highest 10% of the ratios) so that the anomalous region — which really
-    differs between the two views — does not skew the estimate.
+    Both inputs are METRIC depth maps (metres) with 0 = background.  The
+    scale factor is estimated from the ratio d_ref/d_qry over pixels where
+    BOTH are valid (>0), using a trimmed median (default: drop the lowest
+    10% and the highest 10% of the ratios) so that the anomalous region —
+    which really differs between the two views — does not skew the estimate.
 
-    Returns (s, aligned_query) where aligned_query = s * d_qry (clipped to
-    [0, 1]); s = 1.0 when too few co-valid pixels exist.
+    ``d_max`` caps the aligned depth (default: no cap).  Returns
+    (s, aligned_query) with aligned_query = s * d_qry; s = 1.0 when too few
+    co-valid pixels exist.
     """
     both = (d_ref > 0) & (d_qry > 0)
     n = int(both.sum())
@@ -135,16 +249,21 @@ def align_scale(d_ref, d_qry, trim=0.1):
     s = float(np.median(r))
     if not np.isfinite(s) or s <= 0:
         return 1.0, d_qry.copy()
-    return s, np.clip(d_qry * s, 0.0, 1.0)
+    aligned = d_qry * s
+    if d_max is not None:
+        aligned = np.clip(aligned, 0.0, d_max)
+    return s, aligned
 
 
 def normalize_pair(d_ref, d_qry, p_lo=2.0, p_hi=98.0):
-    """Joint percentile normalisation of a (ref, query) depth pair.
+    """Joint percentile normalisation of a (ref, query) METRIC depth pair.
 
     Uses the percentiles of the union of valid pixels so both maps land in a
-    comparable [0,1] range even when one has a residual offset.  Background
-    (0) stays 0: the clip lower bound is 0, so the background never becomes
-    negative.
+    comparable [0,1] range even after alignment.  NOTE: after this step the
+    maps are no longer metric — near-object pixels get HIGH values.  Depth
+    direction convention: SMALLER metric depth (closer to camera) is MORE
+    anomalous-relevant, so the query/ref band comparison stays consistent.
+    Background (0) stays 0.
     """
     vals = np.concatenate([d_ref[d_ref > 0], d_qry[d_qry > 0]])
     if vals.size == 0:
@@ -153,10 +272,9 @@ def normalize_pair(d_ref, d_qry, p_lo=2.0, p_hi=98.0):
     if hi <= lo:
         hi = lo + 1e-6
     def _norm(m):
-        m = np.clip(m, lo, hi)          # background (0) is BELOW lo and
-        m = m.copy()                    # re-map to 0 explicitly afterwards
-        out = (m - lo) / (hi - lo)
-        out[m <= 0] = 0.0               # keep background exactly 0
+        out = np.zeros_like(m)
+        obj = m > 0
+        out[obj] = np.clip((m[obj] - lo) / (hi - lo), 0.0, 1.0)
         return out
     return _norm(d_ref), _norm(d_qry)
 
@@ -335,7 +453,7 @@ class DualDepthDataset(Dataset):
             self.shapes_root, f"shape_{model_id}", self.ref_subdir, filename)
         d_ref_full = load_reference_depth(ref_path)
 
-        # ---------------- query DA3 depth ---------------------------------
+        # ---------------- query DA3 depth (metric) ------------------------
         qry_entry = self.anno_index.get(key.lower(), {})
         d_qry_path = qry_entry.get("depth_query")
         if d_qry_path is None or not os.path.exists(d_qry_path):
@@ -343,7 +461,7 @@ class DualDepthDataset(Dataset):
                 f"DA3 query depth not found for {key}. Run stage 1 first:\n"
                 f"  python segmentation.py --data-path {self.root}\n"
                 f"(expected {os.path.join(self.root, 'annotations', bucket, f'depth_query_{key}.png')})")
-        d_qry_full = decode_depth_u8(
+        d_qry_full = decode_query_depth(
             imread_unicode(d_qry_path, cv2.IMREAD_UNCHANGED))
 
         # --------------- scale alignment + joint normalisation ------------

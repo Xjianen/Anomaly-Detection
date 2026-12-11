@@ -24,17 +24,21 @@ Loss (unchanged from the PTAD_v2 design doc):
 
 Usage (server)::
 
-    # stage 1 FIRST (once): DA3 query-depth generation
-    python segmentation.py --data-path /data/xje/datasets/brokenchairs180k
-
-    # stage 2: train (val after every epoch; best checkpoint by val AUC)
+    # Full pipeline in ONE command: train.py checks the prerequisites
+    # (SAM masks + DA3 query depths) and runs whatever is missing first:
+    #   SAM foreground segmentation  ->  DA3 depth generation  ->  training
     python train.py \
         --data-path /data/xje/datasets/brokenchairs180k \
         --result-dir ./result_dualdepth \
+        --sam_checkpoint checkpoints/sam_vit_h_4b8939.pth \
         --epochs 20 --batch-size 16 --lr 1e-4
 
-    # test only
+    # test only (auto-prepares too)
     python train.py --data-path ... --test-only --result-dir ./result_dualdepth
+
+    # manual control
+    python train.py --skip_prepare       # assume SAM+DA3 outputs exist
+    python train.py --prepare_only       # run SAM+DA3 then exit (no training)
 
     # ablations of the scale-alignment strategy
     python train.py --no_align_query_scale     # raw DA3 scale
@@ -58,6 +62,89 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from model.ptad_net import PTADNet, NUM_TYPES
 from data.dataset_depth import get_data_loader, collate
 from utils.box_utils import bbox_iou, xywh2xyxy, generalized_box_iou
+
+
+# ---------------------------------------------------------------------------
+# automatic preparation: SAM segmentation + DA3 query depth
+# ---------------------------------------------------------------------------
+def prepare_data(args):
+    """Run SAM segmentation and DA3 depth generation when outputs are missing.
+
+    Order (per the user's pipeline): SAM foreground masks first (needed to
+    filter the DA3 depth background), then DA3 query depths, then return so
+    training can start.  Existing files are never recomputed.
+    """
+    root = args.data_path
+    import glob as _glob
+    query_paths = sorted(_glob.glob(
+        os.path.join(root, "images", "*", "render_*.png")))
+    if not query_paths:
+        print(f"[prepare] WARNING: no query images under {root}")
+
+    # ---- stage 0: SAM foreground masks (shapes/shape_<model>/sam_mask/) --
+    need_sam = []
+    for p in query_paths:
+        fn = os.path.basename(p)
+        model_id = fn.split("_")[1]
+        mask_p = os.path.join(root, "shapes", f"shape_{model_id}",
+                              "sam_mask", fn)
+        if not os.path.exists(mask_p):
+            need_sam.append(p)
+    if need_sam:
+        print(f"[prepare] SAM: {len(need_sam)} images without foreground "
+              f"masks; running SAM segmentation ...")
+        from segment.sam_segment import SAMSegmenter
+        segmenter = SAMSegmenter(
+            checkpoint_path=args.sam_checkpoint,
+            model_type=args.sam_model_type,
+            device=args.sam_device or args.device)
+        n_ok = 0
+        for p in tqdm(need_sam, desc="SAM"):
+            fn = os.path.basename(p)
+            model_id = fn.split("_")[1]
+            mask_dir = os.path.join(root, "shapes", f"shape_{model_id}",
+                                    "sam_mask")
+            os.makedirs(mask_dir, exist_ok=True)
+            try:
+                if segmenter.segment_file(p, os.path.join(mask_dir, fn)):
+                    n_ok += 1
+            except Exception as exc:  # noqa: BLE001
+                print(f"  [SAM fail] {p}: {exc}")
+        print(f"[prepare] SAM done: {n_ok}/{len(need_sam)} masks written")
+    else:
+        print("[prepare] SAM: all foreground masks present")
+
+    # ---- stage 1: DA3 query depths ---------------------------------------
+    need_da3 = []
+    for p in query_paths:
+        fn = os.path.basename(p)
+        bucket = os.path.basename(os.path.dirname(p))
+        key = fn[len("render_"):-len(".png")]
+        depth_p = os.path.join(root, "annotations", bucket,
+                               f"depth_query_{key}.png")
+        if not os.path.exists(depth_p):
+            need_da3.append(p)
+    if need_da3:
+        print(f"[prepare] DA3: {len(need_da3)} images without query depths; "
+              f"running DA3 inference ...")
+        # reuse segmentation.py's CLI (it skips existing files by default)
+        import subprocess
+        cmd = [sys.executable,
+               os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "segmentation.py"),
+               "--data-path", root,
+               "--model", args.da3_model,
+               "--process_res", str(args.da3_process_res),
+               "--device", args.device,
+               "--skip_errors"]
+        print("[prepare] $", " ".join(cmd))
+        ret = subprocess.run(cmd)
+        if ret.returncode != 0:
+            raise RuntimeError(
+                "segmentation.py failed during auto-prepare "
+                f"(exit {ret.returncode}). Run it manually to see details.")
+    else:
+        print("[prepare] DA3: all query depths present")
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +300,8 @@ def evaluate(model, loader, device):
 # ---------------------------------------------------------------------------
 def train(args):
     device = args.device
+    if not args.skip_prepare:
+        prepare_data(args)
     train_loader, val_loader, _ = get_data_loader(
         args.data_path, batch_size=args.batch_size,
         num_workers=args.num_workers, use_mask=True,
@@ -314,6 +403,8 @@ def train(args):
 
 def test(args):
     device = args.device
+    if not args.skip_prepare:
+        prepare_data(args)
     _, _, test_loader = get_data_loader(
         args.data_path, batch_size=args.batch_size,
         num_workers=args.num_workers, use_mask=True,
@@ -367,12 +458,34 @@ if __name__ == "__main__":
     parser.add_argument("--lambda-type", type=float, default=1.0)
     parser.add_argument("--lambda-mask", type=float, default=5.0)
     parser.add_argument("--test-only", action="store_true")
+    # auto-prepare (SAM -> DA3 -> train)
+    parser.add_argument("--skip_prepare", action="store_true",
+                        help="do not auto-run SAM/DA3 preparation; assume "
+                             "depth_query_*.png and sam_mask/ exist")
+    parser.add_argument("--prepare_only", action="store_true",
+                        help="run SAM + DA3 preparation, then exit "
+                             "(no training)")
+    parser.add_argument("--sam_checkpoint", type=str,
+                        default="checkpoints/sam_vit_h_4b8939.pth",
+                        help="SAM checkpoint for auto-prepare")
+    parser.add_argument("--sam_model_type", type=str, default="vit_h",
+                        choices=["vit_h", "vit_l", "vit_b"])
+    parser.add_argument("--sam_device", type=str, default=None,
+                        help="device for SAM (default: same as --device)")
+    parser.add_argument("--da3_model", type=str,
+                        default="weights/DA3METRIC-LARGE",
+                        help="DA3 model for auto-prepare (passed to "
+                             "segmentation.py --model)")
+    parser.add_argument("--da3_process_res", type=int, default=504)
 
     args = parser.parse_args()
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    if args.test_only:
+    if args.prepare_only:
+        prepare_data(args)
+        print("[prepare_only] done, exiting without training.")
+    elif args.test_only:
         test(args)
     else:
         train(args)
