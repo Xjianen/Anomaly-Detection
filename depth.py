@@ -752,4 +752,3 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # CUDA_VISIBLE_DEVICES=7 python depth.py --shape_filter shape_1127 --max_images 10
-# CUDA_VISIBLE_DEVICES=7 python depth.py --shape_filter shape_1127 --max_images 10
